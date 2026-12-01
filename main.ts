@@ -46,22 +46,40 @@ import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
 
-// Money is USDC raw units (1 USDC = 1,000,000).
-const CORE1_NOTIONAL = 600_000_000n;
-const CORE2_NOTIONAL = 200_000_000n;
-const CORE2_GAP_BARS = 60;
-const CORE2_DIP_BPS = 50;
-const EMA_LEN = 30;
-const CORE_MIN_BAR = 31;
-const TAC_NOTIONAL = 110_000_000n;
-const TAC_TP_BPS = 25;
-const TAC_SL_BPS = 20;
-const TAC_HOLD = 25;
-const MAX_CONC = 2;
-const PACE_BARS = 12;
-const PACE_FACTOR = 1.2;
-const STOP_DD = 0.08;
-const MAX_SLIPPAGE_BPS = 100;
+// Strategy parameters, in one place. Money is USDC raw units
+// (1 USDC = 1,000,000). Every value is v3 as graded — do not tune here.
+const PARAMS = {
+  // First trend-core size ($600).
+  core1Notional: 600_000_000n,
+  // Dip-buy top-up size ($200).
+  core2Notional: 200_000_000n,
+  // Min bars between the first-core fill and the top-up buy.
+  core2GapBars: 60,
+  // Dip depth below EMA(30) that triggers the top-up (bps).
+  core2DipBps: 50,
+  // EMA length for the trend + dip reference.
+  emaLen: 30,
+  // Earliest bar the first core may fire.
+  coreMinBar: 31,
+  // Scalp lot size ($110 — stays sellable even at its stop).
+  scalpNotional: 110_000_000n,
+  // Scalp take-profit (bps).
+  scalpTpBps: 25,
+  // Scalp stop-loss (bps).
+  scalpSlBps: 20,
+  // Scalp max hold (bars).
+  scalpHold: 25,
+  // Max concurrent scalp lots.
+  maxConc: 2,
+  // Pace guardrail: target 1 fill per this many bars.
+  paceBars: 12,
+  // Pace multiplier for the 20-trade guardrail.
+  paceFactor: 1.2,
+  // Hard-stop equity drawdown (8% liquidates the whole position).
+  stopDd: 0.08,
+  // Max slippage per order (bps).
+  maxSlippageBps: 100,
+} as const;
 
 type LotKind = 'scalp' | 'core1' | 'core2';
 
@@ -208,7 +226,7 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   if (s.gains.length > 14) s.gains.shift();
   if (s.losses.length > 14) s.losses.shift();
   if (s.ema === null) s.ema = close;
-  const k = 2 / (EMA_LEN + 1);
+  const k = 2 / (PARAMS.emaLen + 1);
   s.ema = close * k + s.ema * (1 - k);
   let rsi = 50;
   if (s.gains.length === 14) {
@@ -232,11 +250,11 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   const dd = Number(s.peak - state.equity) / Number(s.peak);
   const pos = state.positions.get(SYMBOL);
   const posQty = pos === undefined ? 0n : pos.qty;
-  if (dd > STOP_DD && posQty > 0n && !s.halted) {
+  if (dd > PARAMS.stopDd && posQty > 0n && !s.halted) {
     s.halted = true;
     s.scalps.length = 0;
     s.awaitingSell.clear();
-    return [{ side: 'sell', symbol: SYMBOL, qty: posQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: 'stop' }];
+    return [{ side: 'sell', symbol: SYMBOL, qty: posQty, max_slippage_bps: PARAMS.maxSlippageBps, client_id: 'stop' }];
   }
   if (s.halted) return [];
 
@@ -248,12 +266,12 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   for (const lot of s.scalps) {
     lot.hold += 1;
     const gainBps = (close / Number(lot.entry) - 1) * 10000;
-    const act = gainBps >= TAC_TP_BPS || gainBps <= -TAC_SL_BPS || lot.hold >= TAC_HOLD;
+    const act = gainBps >= PARAMS.scalpTpBps || gainBps <= -PARAMS.scalpSlBps || lot.hold >= PARAMS.scalpHold;
     if (act) {
       s.exitSeq += 1;
       const cid = 'x' + String(s.exitSeq);
       s.awaitingSell.set(cid, lot);
-      exitOrders.push({ side: 'sell', symbol: SYMBOL, qty: lot.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: cid });
+      exitOrders.push({ side: 'sell', symbol: SYMBOL, qty: lot.qty, max_slippage_bps: PARAMS.maxSlippageBps, client_id: cid });
     } else {
       stillOpen.push(lot);
     }
@@ -263,12 +281,12 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   // First core: one $600 buy on the first up-trend RSI upturn under 50
   // after bar 31. Whether the buy goes out or the cash is short, no
   // scalp is bought on a bar the core signal fires.
-  if (!s.core1In && !s.core1Waiting && s.closes >= CORE_MIN_BAR && uptrend && turning && rsi < 50) {
-    if (state.cash >= CORE1_NOTIONAL) {
+  if (!s.core1In && !s.core1Waiting && s.closes >= PARAMS.coreMinBar && uptrend && turning && rsi < 50) {
+    if (state.cash >= PARAMS.core1Notional) {
       s.core1Waiting = true;
       return [
         ...exitOrders,
-        { side: 'buy', symbol: SYMBOL, notional_quote_units: CORE1_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: 'core1' },
+        { side: 'buy', symbol: SYMBOL, notional_quote_units: PARAMS.core1Notional, max_slippage_bps: PARAMS.maxSlippageBps, client_id: 'core1' },
       ];
     }
     return exitOrders;
@@ -280,14 +298,14 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   // first core: no scalp is bought on a bar this signal fires.
   if (
     !s.core2In && !s.core2Waiting && s.core1In && s.core1FillBar >= 0 &&
-    s.bars - s.core1FillBar >= CORE2_GAP_BARS &&
-    close < ema * (1 - CORE2_DIP_BPS / 10000) && turning && rsi < 50
+    s.bars - s.core1FillBar >= PARAMS.core2GapBars &&
+    close < ema * (1 - PARAMS.core2DipBps / 10000) && turning && rsi < 50
   ) {
-    if (state.cash >= CORE2_NOTIONAL) {
+    if (state.cash >= PARAMS.core2Notional) {
       s.core2Waiting = true;
       return [
         ...exitOrders,
-        { side: 'buy', symbol: SYMBOL, notional_quote_units: CORE2_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: 'core2' },
+        { side: 'buy', symbol: SYMBOL, notional_quote_units: PARAMS.core2Notional, max_slippage_bps: PARAMS.maxSlippageBps, client_id: 'core2' },
       ];
     }
     return exitOrders;
@@ -304,15 +322,15 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   // 12 bars that the 20-trade guardrail needs. Once the top-up is in,
   // strict-only: with one scalp slot left, the loose signal would fill
   // it with the worst trades.
-  const behind = s.fills < (s.bars / PACE_BARS) * PACE_FACTOR;
+  const behind = s.fills < (s.bars / PARAMS.paceBars) * PARAMS.paceFactor;
   const sigStrict = uptrend && rsi < 50;
   const sigLoose = (uptrend && rsi < 60) || rsi < 45;
   const sig = s.core2In ? sigStrict : (behind ? sigLoose : sigStrict);
-  if (sig && s.scalps.length < MAX_CONC && state.cash >= TAC_NOTIONAL) {
+  if (sig && s.scalps.length < PARAMS.maxConc && state.cash >= PARAMS.scalpNotional) {
     s.scalpSeq += 1;
     return [
       ...exitOrders,
-      { side: 'buy', symbol: SYMBOL, notional_quote_units: TAC_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: 's' + String(s.scalpSeq) },
+      { side: 'buy', symbol: SYMBOL, notional_quote_units: PARAMS.scalpNotional, max_slippage_bps: PARAMS.maxSlippageBps, client_id: 's' + String(s.scalpSeq) },
     ];
   }
   return exitOrders;
